@@ -14,6 +14,8 @@
   Steps
     1. Checks: admin rights, git, target folder, service
     2. Fetches Dev-Abhishek from GitHub and checks it has the expected files
+       Pre-flight: runs the new code on a COPY of kb_system.db and stops if any
+       existing user, KB, author or contribution count would change
     3. Backs up backend\, frontend\, .env and kb_system.db to <target>\backups\<timestamp>\
     4. Stops the service, checks out backend\ and frontend\ from Dev-Abhishek
     5. Makes sure .env has MAIL_CLIENT_SECRET (asks for it once) and KC_PUBLIC_URL
@@ -139,7 +141,7 @@ Write-Step "Fetching $Branch"
 Invoke-Git @('fetch', 'origin', $Branch) | Out-Null
 $newCommit = (Invoke-Git @('rev-parse', 'FETCH_HEAD')).ToString().Trim()
 $newSubject = (Invoke-Git @('log', '-1', '--format=%h %ad %s', '--date=short', 'FETCH_HEAD')).ToString().Trim()
-foreach ($f in 'backend/main.py', 'backend/notify.py', 'backend/mail_sender.py', 'backend/email_templates.py', 'frontend/app.js', 'frontend/index.html', 'update_production.ps1', 'rollback_production.ps1') {
+foreach ($f in 'backend/main.py', 'backend/notify.py', 'backend/mail_sender.py', 'backend/email_templates.py', 'frontend/app.js', 'frontend/index.html', 'update_production.ps1', 'rollback_production.ps1', 'tools/check_upgrade.py') {
     try { Invoke-Git @('cat-file', '-e', "FETCH_HEAD:$f") | Out-Null }
     catch { Fail "The fetched $Branch is missing $f. Nothing was changed." }
 }
@@ -148,6 +150,32 @@ Write-Host "  Target    : $Target"
 Write-Host "  Links     : $PublicUrl"
 if ($PilotRedirect) { Write-Host "  Mode      : PILOT - every email goes to $PilotRedirect" -ForegroundColor Yellow }
 else { Write-Host '  Mode      : LIVE - emails go to the real recipients' -ForegroundColor Green }
+
+# ------------------------------------------------------------------ pre-flight data check (read-only)
+Write-Step 'Pre-flight check: running the new code on a COPY of the database'
+$py = @((Join-Path $Target '.venv\Scripts\python.exe'), (Join-Path $Target 'runtime\python.exe')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $py) { $pc = Get-Command python -ErrorAction SilentlyContinue; if ($pc) { $py = $pc.Source } }
+if (-not $py) { Fail 'No Python found for the pre-flight check. Nothing was changed.' }
+$checkDir = Join-Path $env:TEMP ('kc_upgrade_' + (Get-Date -Format 'yyyyMMddHHmmss'))
+New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+try {
+    $tarFile = Join-Path $checkDir 'new.tar'
+    Invoke-Git @('archive', '--format=tar', '-o', $tarFile, 'FETCH_HEAD', 'backend', 'tools/check_upgrade.py') | Out-Null
+    & tar -xf $tarFile -C $checkDir
+    if ($LASTEXITCODE -ne 0) { Fail 'Could not unpack the new code for the check. Nothing was changed.' }
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & $py (Join-Path $checkDir 'tools\check_upgrade.py') --db (Join-Path $Target 'kb_system.db') --code $checkDir 2>&1 |
+        ForEach-Object { "$_" } |
+        Where-Object { $_ -notmatch 'ARC4|CryptographyDeprecation|^\[Help Indexer\]|^Discovered |^Successfully processed|^Indexing completed|^INFO' } |
+        ForEach-Object { Write-Host "  $_" }
+    $checkExit = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+} finally {
+    Remove-Item $checkDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($checkExit -eq 1) { Fail 'The new code would change existing users or KB contributions (see above). Nothing was changed.' }
+if ($checkExit -ne 0) { Fail 'The pre-flight check could not run (see above). Nothing was changed.' }
+Write-Host '  Existing users, KBs and contributions are safe.' -ForegroundColor Green
 
 $envPath = Join-Path $Target '.env'
 $secret = Read-EnvValue $envPath 'MAIL_CLIENT_SECRET'
@@ -193,7 +221,7 @@ try {
 
     Write-Step 'Starting the service'
     if (-not (Start-KC)) { throw "The site did not answer on port $Port within 2 minutes." }
-    Write-Host "  Site is up on port $Port." -ForegroundColor Green
+    if ($NoService) { Write-Host '  (Service not touched: -NoService)' } else { Write-Host "  Site is up on port $Port." -ForegroundColor Green }
 
     if (-not $NoService) {
         Start-Sleep -Seconds 3
