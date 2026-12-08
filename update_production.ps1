@@ -157,7 +157,7 @@ $py = @((Join-Path $Target '.venv\Scripts\python.exe'), (Join-Path $Target 'runt
 if (-not $py) { $pc = Get-Command python -ErrorAction SilentlyContinue; if ($pc) { $py = $pc.Source } }
 if (-not $py) { Fail 'No Python found for the pre-flight check. Nothing was changed.' }
 $checkDir = Join-Path $env:TEMP ('kc_upgrade_' + (Get-Date -Format 'yyyyMMddHHmmss'))
-New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+New-Item -ItemType Directory -Force -Path $checkDir -WhatIf:$false | Out-Null
 try {
     $tarFile = Join-Path $checkDir 'new.tar'
     Invoke-Git @('archive', '--format=tar', '-o', $tarFile, 'FETCH_HEAD', 'backend', 'tools/check_upgrade.py') | Out-Null
@@ -171,7 +171,7 @@ try {
     $checkExit = $LASTEXITCODE
     $ErrorActionPreference = $prev
 } finally {
-    Remove-Item $checkDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $checkDir -Recurse -Force -ErrorAction SilentlyContinue -WhatIf:$false
 }
 if ($checkExit -eq 1) { Fail 'The new code would change existing users or KB contributions (see above). Nothing was changed.' }
 if ($checkExit -ne 0) { Fail 'The pre-flight check could not run (see above). Nothing was changed.' }
