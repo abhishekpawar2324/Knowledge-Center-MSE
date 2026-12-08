@@ -7,7 +7,7 @@ from typing import List, Optional, Union, Any
 from datetime import datetime, timedelta
 
 from fastapi import FastAPI, Depends, HTTPException, status, File, UploadFile, Form, BackgroundTasks, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import OAuth2PasswordRequestForm
@@ -40,8 +40,11 @@ from backend.database import (
     EnterpriseAuditLog,
     DeletedDocumentPath,
     DocumentFeedback,
-    ArticleRequest
+    ArticleRequest,
+    EmailOutbox
 )
+from backend import notify as kc_notify
+from backend import mail_sender
 from backend.auth import (
     get_password_hash,
     verify_password,
@@ -49,6 +52,8 @@ from backend.auth import (
     get_current_user,
     get_current_user_optional,
     require_role,
+    has_role,
+    is_admin,
     ACCESS_TOKEN_EXPIRE_MINUTES,
 )
 from backend.indexer import (
@@ -290,6 +295,7 @@ def _background_startup_index():
 @app.on_event("startup")
 def on_startup():
     threading.Thread(target=_background_startup_index, daemon=True).start()
+    kc_notify.start_worker()
 
 # Static mounts with existence checks
 if os.path.exists(CONFLUENCE_DIR):
@@ -2631,7 +2637,7 @@ def delete_comment(comment_id: int, current_user: User = Depends(get_current_use
     comment = db.query(Comment).filter(Comment.id == comment_id).first()
     if not comment:
         raise HTTPException(status_code=404, detail="Comment not found")
-    if comment.username != current_user.username and current_user.role not in ["Admin", "Editor"]:
+    if comment.username != current_user.username and not has_role(current_user, "Admin", "Editor"):
         raise HTTPException(status_code=403, detail="Permission denied")
     db.delete(comment)
     db.commit()
@@ -2714,7 +2720,7 @@ def update_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role not in ["Admin", "Editor"]:
+    if not has_role(current_user, "Admin", "Editor"):
         raise HTTPException(status_code=403, detail="Permission denied")
         
     doc = db.query(Document).filter(Document.id == doc_id).first()
@@ -2776,6 +2782,52 @@ def update_document(
 
 # ----------------- Document Upload & KB Authoring (Direct Publication & Instant Re-Indexing) -----------------
 
+def _notify_new_upload(db, request, docs, target_status, author_name, notify_audience, reviewer_note):
+    """Email admins/reviewers about new KBs and store the author's announcement choice.
+
+    The "tell other users" option only applies to a single KB, so a ZIP of fifty
+    files can never send fifty announcements to the whole company. Email problems
+    never fail the upload: they are logged and the upload still succeeds."""
+    audience = (notify_audience or "none").lower().strip()
+    if audience not in kc_notify.AUDIENCES or len(docs) != 1:
+        audience = "none"
+    note = (reviewer_note or "").strip()[:1000]
+    summary = {"reviewers": 0, "admins": 0, "announced": 0, "audience": audience, "audience_count": 0}
+    if not docs:
+        return summary
+    try:
+        for d in docs:
+            d.notify_audience = audience
+            if note:
+                d.submit_note = note
+        db.commit()
+        base = kc_notify.base_url(request)
+        if len(docs) > 1:
+            note = (note + "\n\n" if note else "") + f"This upload contained {len(docs)} KBs. Open the review queue to see all of them."
+        lead = docs[0]
+        if target_status == "pending_review":
+            res = kc_notify.on_kb_submitted(db, lead, author_name, base, note)
+            summary.update(reviewers=res["reviewers"], admins=res["admins"])
+            if audience != "none":
+                summary["audience_count"] = kc_notify.audience_count(db, audience, lead.product, author_name)
+        else:
+            res = kc_notify.on_kb_published(db, lead, author_name, base)
+            summary.update(admins=res["admins"], announced=res["announced"], audience_count=res["announced"])
+    except Exception as e:
+        db.rollback()
+        print(f"[MAIL] could not queue upload notifications: {e}")
+    return summary
+
+
+@app.get("/api/notify/audience-count")
+def get_notify_audience_count(product: str = "xpi", audience: str = "all",
+                              current_user: User = Depends(require_role(CONTRIBUTOR_ROLES)),
+                              db: Session = Depends(get_db)):
+    """How many people the "tell other users" option would email, shown next to the option."""
+    aud = audience if audience in ("product", "all") else "none"
+    return {"audience": aud, "count": kc_notify.audience_count(db, aud, product.lower(), current_user.username)}
+
+
 @app.post("/api/upload")
 def upload_documents(
     background_tasks: BackgroundTasks,
@@ -2783,6 +2835,8 @@ def upload_documents(
     files: List[UploadFile] = File(...),
     product: Optional[str] = Form("xpi"),
     upload_mode: Optional[str] = Form("publish"), # "publish" vs "review"
+    notify_audience: Optional[str] = Form("none"), # who to tell once published: none, product, all
+    reviewer_note: Optional[str] = Form(""),
     current_user: User = Depends(require_role(CONTRIBUTOR_ROLES)),
     db: Session = Depends(get_db)
 ):
@@ -2900,9 +2954,7 @@ def upload_documents(
     db.add(notif)
     db.commit()
 
-    if target_status == "published":
-        for doc in saved_docs:
-            background_tasks.add_task(notify_document_uploaded, doc.title, prod, author_name, doc.file_type)
+    notified = _notify_new_upload(db, request, saved_docs, target_status, author_name, notify_audience, reviewer_note)
 
     msg = f"Uploaded {saved_count} document(s) in {prod.upper()} space with status '{target_status}'."
 
@@ -2924,7 +2976,8 @@ def upload_documents(
         "product": prod,
         "uploaded_count": saved_count,
         "status": target_status,
-        "total_indexed": total_indexed
+        "total_indexed": total_indexed,
+        "notified": notified
     }
 
 @app.post("/api/kb/upload-asset")
@@ -3012,6 +3065,8 @@ async def create_kb_article(
     doc_type = _text("doc_type") or _text("category") or "troubleshooting"
     tags = _text("tags")
     upload_mode = _text("upload_mode") or "publish"
+    notify_audience = _text("notify_audience") or "none"
+    reviewer_note = _text("reviewer_note")
 
     if not title.strip() or not content.strip():
         raise HTTPException(status_code=400, detail="Title and content are required.")
@@ -3077,16 +3132,17 @@ async def create_kb_article(
             message=f"Published by {author_name} in {prod.upper()} space.",
             doc_id=new_doc.id
         )
-        background_tasks.add_task(notify_document_uploaded, new_doc.title, prod, author_name, "md")
         
     db.add(notif)
     db.commit()
+    notified = _notify_new_upload(db, request, [new_doc], target_status, author_name, notify_audience, reviewer_note)
 
     return {
         "id": new_doc.id,
         "doc_id": new_doc.id,
         "title": new_doc.title,
         "status": target_status,
+        "notified": notified,
         "message": f"KB article '{title}' submitted with status '{target_status}'."
     }
 
@@ -3110,7 +3166,7 @@ def get_user_contributions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     
     scope_clean = (scope or "live").lower().strip()
@@ -3620,9 +3676,84 @@ def get_user_contributions(
 
 # ----------------- Admin Panel Endpoints -----------------
 
+# ----------------- Email & Notifications (Admin) -----------------
+
+@app.get("/api/admin/email/status")
+def admin_email_status(request: Request, current_user: User = Depends(require_role(["Admin"])), db: Session = Depends(get_db)):
+    since = datetime.utcnow() - timedelta(days=7)
+    counts = dict(db.query(EmailOutbox.status, func.count(EmailOutbox.id))
+                  .filter(EmailOutbox.created_at >= since).group_by(EmailOutbox.status).all())
+    users_total = db.query(User).filter(User.is_active == True).count()
+    users_with_email = db.query(User).filter(User.is_active == True, User.email.isnot(None), User.email != "").count()
+    return {
+        **mail_sender.status(),
+        "last_7_days": {k: counts.get(k, 0) for k in ("sent", "queued", "failed", "skipped")},
+        "users_total": users_total,
+        "users_with_email": users_with_email,
+        "public_url": kc_notify.base_url(request),
+        "public_url_configured": True,
+    }
+
+
+@app.post("/api/admin/email/test")
+async def admin_email_test(request: Request, current_user: User = Depends(require_role(["Admin"])), db: Session = Depends(get_db)):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    to_email = _clean_email((body or {}).get("to")) if isinstance(body, dict) else ""
+    target = to_email or current_user.email or _clean_email(current_user.username)
+    if not target:
+        raise HTTPException(status_code=400, detail="Your account has no email address. Enter one to send the test to.")
+    row = kc_notify.queue_test_email(db, current_user, kc_notify.base_url(request), target)
+    return {"id": row.id, "to": target, "message": f"Test email queued for {target}. It usually arrives within a minute."}
+
+
+@app.get("/api/admin/email/outbox")
+def admin_email_outbox(status: Optional[str] = None, limit: int = 100,
+                       current_user: User = Depends(require_role(["Admin"])), db: Session = Depends(get_db)):
+    q = db.query(EmailOutbox)
+    if status and status != "all":
+        q = q.filter(EmailOutbox.status == status)
+    rows = q.order_by(EmailOutbox.id.desc()).limit(max(1, min(limit, 500))).all()
+    return [{
+        "id": r.id, "to": r.to_email, "subject": r.subject, "event": r.event_type, "status": r.status,
+        "attempts": r.attempts or 0, "error": r.last_error or "", "doc_id": r.doc_id,
+        "created_at": r.created_at.strftime("%Y-%m-%d %H:%M") + " UTC" if r.created_at else "",
+        "sent_at": r.sent_at.strftime("%Y-%m-%d %H:%M") + " UTC" if r.sent_at else "",
+    } for r in rows]
+
+
+@app.get("/api/admin/email/outbox/{row_id}/preview", response_class=HTMLResponse)
+def admin_email_preview(row_id: int, current_user: User = Depends(require_role(["Admin"])), db: Session = Depends(get_db)):
+    row = db.query(EmailOutbox).filter(EmailOutbox.id == row_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Email not found")
+    return HTMLResponse(row.html_body, headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:"})
+
+
+@app.post("/api/admin/email/outbox/{row_id}/resend")
+def admin_email_resend(row_id: int, current_user: User = Depends(require_role(["Admin"])), db: Session = Depends(get_db)):
+    row = db.query(EmailOutbox).filter(EmailOutbox.id == row_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Email not found")
+    row.status = "queued"
+    row.attempts = 0
+    row.last_error = None
+    row.next_attempt_at = datetime.utcnow()
+    db.commit()
+    kc_notify._wake.set()
+    return {"message": f"Email to {row.to_email} queued again."}
+
+
+def _clean_email(value: Optional[str]) -> str:
+    v = (value or "").strip().lower()
+    return v if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v) else ""
+
+
 @app.get("/api/admin/users")
 def get_users(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     users = db.query(User).all()
     return [{
@@ -3630,6 +3761,7 @@ def get_users(current_user: User = Depends(get_current_user), db: Session = Depe
         "username": u.username, 
         "role": u.role,
         "product_space": getattr(u, "product_space", "all") or "all",
+        "email": u.email or "",
         "is_active": getattr(u, "is_active", True) if getattr(u, "is_active", None) is not None else True
     } for u in users]
 
@@ -3641,10 +3773,11 @@ def create_user(
     role: str = Form(...),
     product_space: Optional[str] = Form("all"),
     is_active: Optional[str] = Form("true"),
+    email: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     if not username.strip() or not password.strip():
         raise HTTPException(status_code=400, detail="Username and password are required.")
@@ -3658,8 +3791,9 @@ def create_user(
         username=username.strip(), 
         hashed_password=hashed_pw, 
         role=role.strip(),
-        product_space=product_space.strip().lower() if product_space else "all",
-        is_active=active_flag
+        product_space="all" if role == "Admin" else (product_space.strip().lower() if product_space else "all"),
+        is_active=active_flag,
+        email=_clean_email(email) or _clean_email(username) or None
     )
     db.add(new_user)
     db.commit()
@@ -3685,10 +3819,11 @@ def update_user(
     product_space: Optional[str] = Form(None),
     password: Optional[str] = Form(None),
     is_active: Optional[str] = Form(None),
+    email: Optional[str] = Form(None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -3701,6 +3836,13 @@ def update_user(
         user.role = new_role
     if product_space:
         user.product_space = product_space.strip().lower()
+    if is_admin(user):
+        user.product_space = "all"  # Admins manage every product space
+    if email is not None:
+        cleaned = _clean_email(email)
+        if email.strip() and not cleaned:
+            raise HTTPException(status_code=400, detail="That email address does not look valid.")
+        user.email = cleaned or None
     if password and password.strip():
         user.hashed_password = get_password_hash(password.strip())
     if is_active is not None:
@@ -3724,7 +3866,7 @@ def update_user(
 
 @app.delete("/api/admin/users/{user_id}")
 def delete_user(user_id: int, request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -3751,7 +3893,7 @@ def delete_user(user_id: int, request: Request, current_user: User = Depends(get
 
 @app.post("/api/admin/reindex")
 def trigger_reindex(request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     try:
         count, msg = scan_and_index(db)
@@ -3771,7 +3913,7 @@ def trigger_reindex(request: Request, current_user: User = Depends(get_current_u
 
 @app.get("/api/admin/logs")
 def get_logs(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     logs = db.query(IndexLog).order_by(IndexLog.timestamp.desc()).limit(10).all()
     return [{
@@ -3784,7 +3926,7 @@ def get_logs(current_user: User = Depends(get_current_user), db: Session = Depen
 
 @app.get("/api/admin/files")
 def get_files(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     docs = db.query(Document).order_by(Document.created_at.desc(), Document.id.desc()).all()
     return [{
@@ -3811,7 +3953,7 @@ def update_document_product(
     current_user: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
@@ -3841,7 +3983,7 @@ def update_document_product(
 
 @app.delete("/api/admin/document/{doc_id}")
 def delete_document(doc_id: int, request: Request, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
@@ -3886,7 +4028,7 @@ def get_admin_analytics(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
 
     scope_clean = (scope or "live").lower().strip()
@@ -4045,7 +4187,7 @@ def get_enterprise_audit_logs(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role != "Admin":
+    if not is_admin(current_user):
         raise HTTPException(status_code=403, detail="Admin permission required")
         
     query = db.query(EnterpriseAuditLog)
@@ -4108,9 +4250,29 @@ def get_review_queue(
         "status": d.status or "pending_review",
         "created_at": d.created_at.strftime("%Y-%m-%d %H:%M") if d.created_at else "",
         "review_comment": d.review_comment or "",
+        "submit_note": d.submit_note or "",
+        "notify_audience": d.notify_audience or "none",
         "content": d.content or "No document content available.",
         "content_preview": d.content[:400] if d.content else ""
     } for d in docs]
+
+def _notify_review_decision(db, request, doc, decision, reviewer, comment):
+    try:
+        return kc_notify.on_review_decision(db, doc, decision, reviewer, comment, kc_notify.base_url(request))
+    except Exception as e:
+        db.rollback()
+        print(f"[MAIL] could not queue review notification: {e}")
+        return {"author": False, "announced": 0}
+
+
+def _mail_suffix(mail):
+    parts = []
+    if mail.get("author"):
+        parts.append("The author has been emailed")
+    if mail.get("announced"):
+        parts.append(f"{mail['announced']} users will be told about the new KB")
+    return (" " + ". ".join(parts) + ".") if parts else ""
+
 
 @app.post("/api/review/action")
 async def process_review_action(
@@ -4132,6 +4294,9 @@ async def process_review_action(
 
     client_ip = request.client.host if request.client else "127.0.0.1"
 
+    if action in ("request_changes", "reject") and not reviewer_comment:
+        raise HTTPException(status_code=400, detail="Please add a short note so the author knows what to change.")
+
     if action == "approve":
         doc.status = "published"
         doc.review_comment = None
@@ -4143,7 +4308,8 @@ async def process_review_action(
         db.add(notif)
         log_enterprise_action(db, current_user.username, current_user.role, client_ip, "REVIEW", "REVIEW_APPROVE", f"Approved and published document '{doc.title}' into {(doc.product or 'general').upper()} space.", target_id=doc.id)
         db.commit()
-        return {"status": "published", "message": f"Document '{doc.title}' approved and published successfully!"}
+        mail = _notify_review_decision(db, request, doc, "approve", current_user.username, reviewer_comment)
+        return {"status": "published", "notified": mail, "message": f"Document '{doc.title}' approved and published successfully!{_mail_suffix(mail)}"}
 
     elif action == "request_changes":
         doc.status = "changes_requested"
@@ -4156,7 +4322,8 @@ async def process_review_action(
         db.add(notif)
         log_enterprise_action(db, current_user.username, current_user.role, client_ip, "REVIEW", "REVIEW_REQUEST_CHANGES", f"Requested changes for document '{doc.title}': {reviewer_comment}", target_id=doc.id)
         db.commit()
-        return {"status": "changes_requested", "message": "Changes requested successfully."}
+        mail = _notify_review_decision(db, request, doc, "request_changes", current_user.username, reviewer_comment)
+        return {"status": "changes_requested", "notified": mail, "message": f"Changes requested successfully.{_mail_suffix(mail)}"}
 
     elif action == "reject":
         doc.status = "rejected"
@@ -4169,7 +4336,8 @@ async def process_review_action(
         db.add(notif)
         log_enterprise_action(db, current_user.username, current_user.role, client_ip, "REVIEW", "REVIEW_REJECT", f"Rejected document submission '{doc.title}': {reviewer_comment}", target_id=doc.id)
         db.commit()
-        return {"status": "rejected", "message": "Document rejected."}
+        mail = _notify_review_decision(db, request, doc, "reject", current_user.username, reviewer_comment)
+        return {"status": "rejected", "notified": mail, "message": f"Document rejected.{_mail_suffix(mail)}"}
 
     else:
         raise HTTPException(status_code=400, detail="Invalid action")

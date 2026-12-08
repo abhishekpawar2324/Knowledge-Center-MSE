@@ -125,10 +125,19 @@ def get_current_user_optional(request: Request, token: Optional[str] = Depends(o
         pass
     return None
 
+def has_role(user, *roles) -> bool:
+    """Case-insensitive role check, so 'admin', 'Admin' and 'ADMIN' all count."""
+    return bool(user) and (getattr(user, "role", "") or "").strip().lower() in {r.lower() for r in roles}
+
+
+def is_admin(user) -> bool:
+    return has_role(user, "Admin")
+
+
 def require_role(allowed_roles: list):
     allowed = {r.lower() for r in allowed_roles}
     def dependency(current_user: User = Depends(get_current_user)):
-        if (current_user.role or "").lower() not in allowed:
+        if (current_user.role or "").strip().lower() not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have permission to access this resource"

@@ -38,6 +38,7 @@ class User(Base):
     role = Column(String, default="Viewer") # Admin, Editor, Viewer
     product_space = Column(String, default="all") # all, xpa, xpi, cloud_native
     is_active = Column(Boolean, default=True)
+    email = Column(String, nullable=True)  # Notification address; defaults to the username when it is an email
 
 class Document(Base):
     __tablename__ = "documents"
@@ -60,6 +61,9 @@ class Document(Base):
     is_pinned = Column(Boolean, default=False)  # Admin/Editor can pin to sidebar
     review_comment = Column(Text, nullable=True) # Reviewer feedback / rejection notes
     is_legacy_import = Column(Boolean, default=False, index=True) # True for historical Confluence/file-server exports
+    # Who the author asked to tell once the KB is published: none, product (users of its space) or all.
+    notify_audience = Column(String, default="none")
+    submit_note = Column(Text, nullable=True)  # Author's note to the reviewer, sent with the review request
 
 class HelpTopic(Base):
     __tablename__ = "help_topics"
@@ -223,6 +227,27 @@ class SupportUtility(Base):
     download_count = Column(Integer, default=0)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class EmailOutbox(Base):
+    """One row per email to send. A background worker delivers them, so a slow
+    or unreachable mail service never holds up an upload or a review action."""
+    __tablename__ = "email_outbox"
+
+    id = Column(Integer, primary_key=True, index=True)
+    to_email = Column(String, nullable=False, index=True)
+    to_name = Column(String, nullable=True)
+    subject = Column(String, nullable=False)
+    html_body = Column(Text, nullable=False)
+    text_body = Column(Text, nullable=True)
+    event_type = Column(String, default="system", index=True)
+    doc_id = Column(Integer, nullable=True)
+    status = Column(String, default="queued", index=True)  # queued, sending, sent, failed, skipped
+    attempts = Column(Integer, default=0)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    next_attempt_at = Column(DateTime, default=datetime.utcnow, index=True)
+    sent_at = Column(DateTime, nullable=True)
+
 
 class UserLoginHistory(Base):
     __tablename__ = "user_login_history"
@@ -397,6 +422,10 @@ def init_db():
             cursor.execute("ALTER TABLE documents ADD COLUMN status TEXT DEFAULT 'published'")
         if "review_comment" not in columns:
             cursor.execute("ALTER TABLE documents ADD COLUMN review_comment TEXT")
+        if "notify_audience" not in columns:
+            cursor.execute("ALTER TABLE documents ADD COLUMN notify_audience TEXT DEFAULT 'none'")
+        if "submit_note" not in columns:
+            cursor.execute("ALTER TABLE documents ADD COLUMN submit_note TEXT")
         if "is_legacy_import" not in columns:
             cursor.execute("ALTER TABLE documents ADD COLUMN is_legacy_import INTEGER DEFAULT 0")
             cursor.execute("UPDATE documents SET is_legacy_import = 1 WHERE author NOT IN (SELECT username FROM users)")
@@ -407,6 +436,12 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN product_space TEXT DEFAULT 'all'")
         if "is_active" not in user_cols:
             cursor.execute("ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1")
+        # Admins manage every product space, so an Admin is never limited to one product.
+        cursor.execute("UPDATE users SET product_space = 'all' WHERE lower(trim(role)) = 'admin' AND (product_space IS NULL OR product_space != 'all')")
+        if "email" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN email TEXT")
+        # Users sign in with their company address, so use it as the notification address.
+        cursor.execute("UPDATE users SET email = lower(trim(username)) WHERE (email IS NULL OR email = '') AND username LIKE '%_@_%._%'")
 
         # Seed AI Settings with Groq AI by default if empty, or ensure proper model if Groq is selected
         cursor.execute("SELECT id, provider, model_name, api_base_url, api_key FROM ai_settings LIMIT 1")

@@ -531,6 +531,21 @@
         </div>
       </div>
 
+      <!-- Email notifications for this upload -->
+      <div id="upload-notify-section" class="kc-notify-box">
+        <div id="upload-reviewer-note-wrap">
+          <label for="upload-reviewer-note" class="kc-notify-label">Note to the reviewer <span>optional, included in their email</span></label>
+          <textarea id="upload-reviewer-note" rows="2" maxlength="1000" placeholder="For example: please check the certificate section, the customer uses a wildcard."></textarea>
+        </div>
+        <div class="kc-notify-label" id="upload-audience-label">Tell other users about this KB once it is published</div>
+        <div class="kc-audience" role="radiogroup" aria-labelledby="upload-audience-label">
+          <label class="kc-aud"><input type="radio" name="upload_notify_audience" value="none" checked><span><b>Don't email anyone else</b><small>Only reviewers and admins are told</small></span></label>
+          <label class="kc-aud"><input type="radio" name="upload_notify_audience" value="product"><span><b>Users of this product</b><small id="upload-aud-count-product">Counting…</small></span></label>
+          <label class="kc-aud"><input type="radio" name="upload_notify_audience" value="all"><span><b>Everyone</b><small id="upload-aud-count-all">Counting…</small></span></label>
+        </div>
+        <div id="upload-notify-hint" class="kc-hint"><i data-lucide="mail" style="width:14px; height:14px;"></i><span>Reviewers and admins of the product are emailed automatically.</span></div>
+      </div>
+
       <!-- Drag and drop upload zone -->
       <div id="upload-drop-zone" class="upload-drop-zone" style="padding:40px 20px; text-align:center; border:2px dashed rgba(0,141,199,0.4); border-radius:14px; cursor:pointer; background:rgba(0,141,199,0.04); transition:all 0.25s ease;">
         <input type="file" id="file-upload-input" multiple accept=".html,.htm,.pdf,.docx,.txt,.md,.zip" style="display:none;">
@@ -648,6 +663,9 @@
       </button>
       <button id="admin-tab-loginhistory" class="btn btn-secondary" style="font-size:0.85rem; color:var(--c-emerald); border-color:rgba(52,211,153,0.3);">
         <i data-lucide="shield-check" style="width:15px; height:15px;"></i> 6. User Audit & Login History
+      </button>
+      <button id="admin-tab-email" class="btn btn-secondary" style="font-size:0.85rem; color:var(--c-amber); border-color:rgba(245,158,11,0.3);">
+        <i data-lucide="mail" style="width:15px; height:15px;"></i> 7. Email & Notifications
       </button>
     </div>
 
@@ -1110,6 +1128,61 @@
             <!-- Dynamically populated -->
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- TAB 7: EMAIL & NOTIFICATIONS -->
+    <div id="admin-panel-email" class="hide animate-fade-in kc-mail-panel">
+      <div class="kc-mail-head">
+        <div>
+          <h3>Email &amp; Notifications</h3>
+          <p>Emails are sent from <b id="admin-email-sender">knowledgecenter@magicsoftware.com</b>. Admins hear about every upload, reviewers about KBs waiting for them, and authors about every review decision.</p>
+        </div>
+        <button type="button" id="btn-admin-email-refresh" class="btn btn-secondary" style="font-size:0.8rem;"><i data-lucide="refresh-cw" style="width:14px; height:14px;"></i> Refresh</button>
+      </div>
+
+      <div id="admin-email-status" class="kc-mail-kpis"><div class="kc-mail-kpi">Loading…</div></div>
+      <div id="admin-email-warning" class="kc-mail-warning hide"></div>
+
+      <div class="kc-mail-grid">
+        <div class="kc-mail-card">
+          <h4>Send a test email</h4>
+          <p>Check that emails arrive and look right.</p>
+          <div class="kc-mail-row">
+            <input type="email" id="admin-email-test-to" placeholder="Your email (leave empty to use your account's)">
+            <button type="button" id="btn-admin-email-test" class="btn btn-primary" style="font-size:0.82rem;"><i data-lucide="send" style="width:14px; height:14px;"></i> Send test</button>
+          </div>
+          <div id="admin-email-test-result" class="kc-mail-note"></div>
+        </div>
+        <div class="kc-mail-card">
+          <h4>Who gets which email</h4>
+          <table class="kc-mail-rules">
+            <tr><td>KB uploaded for review</td><td>Admins and reviewers of that product</td></tr>
+            <tr><td>KB published directly</td><td>Admins of that product</td></tr>
+            <tr><td>Approved, changes requested, rejected</td><td>The KB's author, with the reviewer's note</td></tr>
+            <tr><td>Author chose "tell other users"</td><td>That product's users or everyone, once published</td></tr>
+          </table>
+          <p class="kc-mail-note">Reviewers and admins are matched by their product space (Users tab). Nobody is emailed about their own action.</p>
+        </div>
+      </div>
+
+      <div class="kc-mail-card">
+        <div class="kc-mail-row" style="justify-content:space-between;">
+          <h4 style="margin:0;">Email log</h4>
+          <select id="admin-email-filter" style="font-size:0.82rem; padding:6px 10px;">
+            <option value="all">All emails</option>
+            <option value="sent">Sent</option>
+            <option value="queued">Waiting to send</option>
+            <option value="failed">Failed</option>
+            <option value="skipped">Not sent (email off)</option>
+          </select>
+        </div>
+        <div style="overflow-x:auto; margin-top:10px;">
+          <table class="kc-mail-table">
+            <thead><tr><th>Created</th><th>To</th><th>Subject</th><th>Status</th><th></th></tr></thead>
+            <tbody id="admin-email-outbox-body"><tr><td colspan="5">Loading…</td></tr></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1733,6 +1806,14 @@
           </div>
 
           <div class="kb-footer-actions">
+            <label class="kb-notify-inline" title="Send a friendly email about this KB once it is published">
+              <i data-lucide="mail" style="width:14px; height:14px;"></i> Email
+              <select id="kb-input-notify">
+                <option value="none">no one else</option>
+                <option value="product">users of this product</option>
+                <option value="all">everyone</option>
+              </select>
+            </label>
             <span id="kb-draft-save-status" style="font-size:0.75rem; color:var(--c-emerald); font-weight:600; display:none;">✓ Draft Saved</span>
             <button id="btn-discard-write-kb" type="button" class="btn btn-secondary" style="padding:8px 14px; font-size:0.82rem; color:var(--c-rose); border-color:rgba(239,68,68,0.3);" title="Discard all unsaved edits">
               <i data-lucide="trash-2" style="width:14px; height:14px;"></i> Discard Changes
@@ -1767,6 +1848,10 @@
           <input type="text" id="admin-new-user-name" placeholder="e.g. user@magicsoftware.com or username" required style="width:100%; padding:10px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-strong); color:var(--text-main); outline:none;">
         </div>
         <div>
+          <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Notification Email <span style="color:var(--text-muted);">(filled in from the username when it is an email)</span></label>
+          <input type="email" id="admin-new-user-email" placeholder="name@magicsoftware.com" style="width:100%; padding:10px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-strong); color:var(--text-main); outline:none;">
+        </div>
+        <div>
           <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Password</label>
           <input type="password" id="admin-new-user-pass" placeholder="••••••••" required style="width:100%; padding:10px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-strong); color:var(--text-main); outline:none;">
         </div>
@@ -1787,6 +1872,7 @@
             <option value="xpi">🔗 Magic xpi</option>
             <option value="cloud_native">☁️ Cloud Native</option>
           </select>
+          <div id="admin-new-user-space-hint" class="kc-admin-hint hide">Admins have full access to every product space and get notifications for all of them.</div>
         </div>
         <div>
           <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Account Status</label>
@@ -1816,6 +1902,10 @@
           <input type="text" id="admin-edit-user-name" disabled style="width:100%; padding:10px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-color); color:var(--text-muted); outline:none;">
         </div>
         <div>
+          <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Notification Email</label>
+          <input type="email" id="admin-edit-user-email" placeholder="name@magicsoftware.com" style="width:100%; padding:10px; border-radius:8px; background:var(--bg-subtle); border:1px solid var(--border-strong); color:var(--text-main); outline:none;">
+        </div>
+        <div>
           <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Account Status</label>
           <select id="admin-edit-user-status" style="width:100%;">
             <option value="true">🟢 Active (Can Login & Contribute)</option>
@@ -1839,6 +1929,7 @@
             <option value="xpi">🔗 Magic xpi</option>
             <option value="cloud_native">☁️ Cloud Native</option>
           </select>
+          <div id="admin-edit-user-space-hint" class="kc-admin-hint hide">Admins have full access to every product space and get notifications for all of them.</div>
         </div>
         <div>
           <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin-bottom:4px;">Reset Password (Optional)</label>

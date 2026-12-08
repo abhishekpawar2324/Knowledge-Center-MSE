@@ -1013,7 +1013,11 @@ document.addEventListener('DOMContentLoaded', () => {
         container.appendChild(card)
       })
 
-      if (items.length > 0 && !currentReviewItem) {
+      const linked = window.__kcReviewLinkId ? items.find(i => String(i.id) === String(window.__kcReviewLinkId)) : null
+      window.__kcReviewLinkId = null
+      if (linked) {
+        renderReviewItemDetail(linked)
+      } else if (items.length > 0 && !currentReviewItem) {
         renderReviewItemDetail(items[0])
       }
     } catch (e) {
@@ -1050,6 +1054,16 @@ document.addEventListener('DOMContentLoaded', () => {
         <div style="font-size:0.82rem; color:var(--c-sky);">Uploader / Author: <strong>${escapeHtmlText(item.author || 'Contributor')}</strong></div>
       </div>
 
+      ${item.submit_note ? `
+        <div style="padding:10px 14px; border-radius:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.3); color:var(--text-soft); font-size:0.82rem; margin-bottom:10px; flex-shrink:0;">
+          <strong style="color:var(--c-sky);">Note from the author:</strong> ${escapeHtmlText(item.submit_note)}
+        </div>
+      ` : ''}
+      ${(item.notify_audience === 'all' || item.notify_audience === 'product') ? `
+        <div style="padding:8px 14px; border-radius:8px; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.3); color:var(--c-emerald); font-size:0.8rem; margin-bottom:10px; flex-shrink:0;">
+          ✉ When you approve, ${item.notify_audience === 'all' ? 'everyone' : 'all users of this product'} will get an email about this KB, as the author asked.
+        </div>
+      ` : ''}
       ${item.review_comment ? `
         <div style="padding:10px 14px; border-radius:8px; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.3); color:var(--c-amber); font-size:0.82rem; margin-bottom:14px; flex-shrink:0;">
           <strong>Previous Review Notes:</strong> ${escapeHtmlText(item.review_comment)}
@@ -1064,7 +1078,7 @@ document.addEventListener('DOMContentLoaded', () => {
       <!-- Action Panel -->
       <div style="border-top:1px solid var(--border-color); padding-top:14px; flex-shrink:0;">
         <div style="margin-bottom:10px;">
-          <label style="display:block; font-size:0.78rem; color:var(--text-soft); margin-bottom:4px; font-weight:600;">Review Comments / Revision Notes for Author</label>
+          <label style="display:block; font-size:0.78rem; color:var(--text-soft); margin-bottom:4px; font-weight:600;">Note for the author <span style="font-weight:400; color:var(--text-muted);">(emailed to them; required for Request Changes and Reject)</span></label>
           <input type="text" id="review-action-comment" placeholder="Enter comments or requested modifications..." style="width:100%; padding:9px 12px; background:var(--bg-input); border:1px solid var(--border-strong); border-radius:8px; color:var(--text-main); font-size:0.85rem; outline:none;">
         </div>
 
@@ -1118,6 +1132,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!token) return
     const commentInput = document.getElementById('review-action-comment')
     const comment = commentInput ? commentInput.value.trim() : ''
+    if ((action === 'request_changes' || action === 'reject') && !comment) {
+      if (commentInput) {
+        commentInput.focus()
+        commentInput.style.borderColor = 'var(--c-rose)'
+        commentInput.placeholder = 'Please tell the author what to change. This note is emailed to them.'
+      }
+      return
+    }
 
     try {
       const res = await fetch('/api/review/action', {
@@ -1130,6 +1152,8 @@ document.addEventListener('DOMContentLoaded', () => {
         alert(err.detail || 'Review action failed')
         return
       }
+      const result = await res.json().catch(() => ({}))
+      if (window.showToast && result.message) showToast(result.message, 'success')
       currentReviewItem = null
       fetchReviewQueue()
       fetchReviewQueueCount()
@@ -1146,7 +1170,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const adminTabLoginHistory = document.getElementById('admin-tab-loginhistory')
   if (adminTabLoginHistory) {
     adminTabLoginHistory.addEventListener('click', () => {
-      ['admin-panel-users', 'admin-panel-docs', 'admin-panel-reindex', 'admin-panel-analytics', 'admin-panel-contributions', 'admin-panel-loginhistory'].forEach(id => {
+      ['admin-panel-users', 'admin-panel-docs', 'admin-panel-reindex', 'admin-panel-analytics', 'admin-panel-contributions', 'admin-panel-loginhistory', 'admin-panel-email'].forEach(id => {
         const el = document.getElementById(id)
         if (el) el.classList.add('hide')
       })
@@ -5561,7 +5585,8 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
             product,
             version,
             doc_type: docType,
-            content
+            content,
+            notify_audience: (document.getElementById('kb-input-notify') || {}).value || 'none'
           })
         })
         if (!res.ok) {
@@ -5578,6 +5603,9 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
         }
         const data = await res.json()
         localStorage.removeItem(DRAFT_KEY)
+        const kbNotify = document.getElementById('kb-input-notify')
+        if (kbNotify) kbNotify.value = 'none'
+        if (window.showToast && data.notified && data.notified.announced) showToast(`Published. Emailing ${data.notified.announced} people about your KB.`, 'success')
         const modal = document.getElementById('modal-write-kb')
         if (modal) modal.classList.add('hide')
 
@@ -5671,6 +5699,10 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
     const formData = new FormData()
     formData.append('product', targetProduct)
     formData.append('upload_mode', uploadMode)
+    const audienceEl = document.querySelector('input[name="upload_notify_audience"]:checked')
+    formData.append('notify_audience', (audienceEl && !audienceEl.disabled) ? audienceEl.value : 'none')
+    const reviewerNoteEl = document.getElementById('upload-reviewer-note')
+    if (uploadMode === 'review' && reviewerNoteEl && reviewerNoteEl.value.trim()) formData.append('reviewer_note', reviewerNoteEl.value.trim())
     fileList.forEach(f => formData.append('files', f))
 
     try {
@@ -5721,8 +5753,12 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
       })
 
       if (feedback) {
-        feedback.innerHTML = `<div style="padding:14px 18px; border-radius:8px; background:rgba(16,185,129,0.15); color:var(--c-emerald); font-weight:600;">✓ ${data.message || 'Files uploaded and processed successfully!'}</div>`
+        feedback.innerHTML = `<div style="padding:14px 18px; border-radius:8px; background:rgba(16,185,129,0.15); color:var(--c-emerald); font-weight:600;">✓ ${escapeHtmlText(data.message || 'Files uploaded and processed successfully!')}${kcNotifySummaryHtml(data.notified, data.status)}</div>`
       }
+      const noteEl = document.getElementById('upload-reviewer-note')
+      if (noteEl) noteEl.value = ''
+      const noneAud = document.querySelector('input[name="upload_notify_audience"][value="none"]')
+      if (noneAud) noneAud.checked = true
       stagedUploadFiles = []
       if (fileUploadInput) fileUploadInput.value = ''
       updateStagedFilesUI()
@@ -5768,6 +5804,7 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
       `
     }).join('')
 
+    kcRefreshUploadNotify()
     if (proceedBtnText) {
       if (mode === 'review') {
         proceedBtnText.textContent = `Proceed & Send for Review (${stagedUploadFiles.length} File(s) -> Reviewer Queue)`
@@ -5785,8 +5822,72 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
   }
 
   document.querySelectorAll('input[name="upload_mode"]').forEach(radio => {
-    radio.addEventListener('change', updateStagedFilesUI)
+    radio.addEventListener('change', () => { updateStagedFilesUI(); kcRefreshUploadNotify() })
   })
+
+  // ---- Email notification helpers (upload portal, Write KB, review queue) ----
+  const kcAudienceCache = {}
+  async function kcAudienceCount(product, audience) {
+    const key = `${product}|${audience}`
+    if (kcAudienceCache[key] !== undefined) return kcAudienceCache[key]
+    if (!token) return null
+    try {
+      const res = await fetch(`/api/notify/audience-count?product=${encodeURIComponent(product)}&audience=${audience}`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) return null
+      const data = await res.json()
+      kcAudienceCache[key] = data.count
+      return data.count
+    } catch (_) { return null }
+  }
+  const kcPeople = n => (n === null || n === undefined) ? '' : `${n} ${n === 1 ? 'person' : 'people'}`
+
+  async function kcRefreshUploadNotify() {
+    const section = document.getElementById('upload-notify-section')
+    if (!section) return
+    const mode = (document.querySelector('input[name="upload_mode"]:checked') || {}).value || 'review'
+    const product = (document.getElementById('upload-target-product') || {}).value || 'xpi'
+    const noteWrap = document.getElementById('upload-reviewer-note-wrap')
+    if (noteWrap) noteWrap.classList.toggle('hide', mode !== 'review')
+    const many = stagedUploadFiles.length > 1 || stagedUploadFiles.some(f => /\.zip$/i.test(f.name))
+    document.querySelectorAll('input[name="upload_notify_audience"]').forEach(r => {
+      if (r.value === 'none') return
+      r.disabled = many
+      r.closest('.kc-aud')?.classList.toggle('is-disabled', many)
+      if (many && r.checked) document.querySelector('input[name="upload_notify_audience"][value="none"]').checked = true
+    })
+    const hint = document.querySelector('#upload-notify-hint span')
+    if (hint) {
+      hint.textContent = many
+        ? 'Telling other users is available when you upload a single KB, so a batch never floods anyone\'s inbox.'
+        : (mode === 'review'
+          ? 'Reviewers and admins of this product are emailed now. Other users are only told after a reviewer approves.'
+          : 'Admins of this product are emailed now. Other users are told as soon as it is published.')
+    }
+    const label = { xpi: 'Magic xpi', xpa: 'Magic xpa', cloud_native: 'Cloud Native', general: 'General' }[product] || product
+    const pc = document.getElementById('upload-aud-count-product')
+    const ac = document.getElementById('upload-aud-count-all')
+    if (pc) pc.textContent = `${label} users · ${kcPeople(await kcAudienceCount(product, 'product')) || 'count unavailable'}`
+    if (ac) ac.textContent = `All Knowledge Center users · ${kcPeople(await kcAudienceCount(product, 'all')) || 'count unavailable'}`
+  }
+  const uploadProductSel = document.getElementById('upload-target-product')
+  if (uploadProductSel) uploadProductSel.addEventListener('change', kcRefreshUploadNotify)
+  setTimeout(kcRefreshUploadNotify, 0)
+
+  function kcNotifySummaryHtml(n, status) {
+    if (!n) return ''
+    const parts = []
+    if (n.reviewers) parts.push(`${n.reviewers} reviewer${n.reviewers === 1 ? '' : 's'}`)
+    if (n.admins) parts.push(`${n.admins} admin${n.admins === 1 ? '' : 's'}`)
+    let line = parts.length ? `Emailed ${parts.join(' and ')}.` : ''
+    if (n.audience && n.audience !== 'none') {
+      const who = n.audience === 'all' ? 'everyone' : 'users of this product'
+      line += status === 'published'
+        ? ` Telling ${who} (${kcPeople(n.announced)}) about it now.`
+        : ` Once approved, ${who} (${kcPeople(n.audience_count)}) will be told.`
+    }
+    return line ? `<div style="font-weight:500; margin-top:6px; color:var(--text-soft); font-size:0.85rem;">✉ ${escapeHtmlText(line.trim())}</div>` : ''
+  }
+  window.kcNotifySummaryHtml = kcNotifySummaryHtml
 
   const btnClearStaged = document.getElementById('btn-clear-staged-files')
   if (btnClearStaged) {
@@ -5894,7 +5995,8 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
     { btnId: 'admin-tab-reindex', panelId: 'admin-panel-reindex', name: 'reindex' },
     { btnId: 'admin-tab-analytics', panelId: 'admin-panel-analytics', name: 'analytics' },
     { btnId: 'admin-tab-contributions', panelId: 'admin-panel-contributions', name: 'contributions' },
-    { btnId: 'admin-tab-loginhistory', panelId: 'admin-panel-loginhistory', name: 'loginhistory' }
+    { btnId: 'admin-tab-loginhistory', panelId: 'admin-panel-loginhistory', name: 'loginhistory' },
+    { btnId: 'admin-tab-email', panelId: 'admin-panel-email', name: 'email' }
   ]
 
   function switchAdminTab(tabName) {
@@ -5922,7 +6024,116 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
     if (tabName === 'analytics') fetchAdminAnalytics()
     if (tabName === 'contributions') fetchAdminContributions()
     if (tabName === 'loginhistory') fetchLoginHistory()
+    if (tabName === 'email') fetchAdminEmail()
   }
+
+  // --- Admin Tab 7: Email & Notifications ---
+  const kcStatusLabel = { sent: 'Sent', queued: 'Waiting', sending: 'Sending', failed: 'Failed', skipped: 'Not sent' }
+  async function fetchAdminEmail() {
+    const box = document.getElementById('admin-email-status')
+    const warn = document.getElementById('admin-email-warning')
+    if (!box || !token) return
+    try {
+      const res = await fetch('/api/admin/email/status', { headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) throw new Error(await apiErrorMessage(res, 'Could not load email status'))
+      const s = await res.json()
+      const sender = document.getElementById('admin-email-sender')
+      if (sender) sender.textContent = s.sender
+      const ok = s.configured
+      const w = s.last_7_days || {}
+      box.innerHTML = `
+        <div class="kc-mail-kpi ${ok ? 'is-ok' : 'is-bad'}"><b>${ok ? 'Connected' : 'Not set up'}</b><span>${escapeHtmlText(s.provider === 'graph' ? 'Microsoft Graph' : s.provider.toUpperCase())} · ${escapeHtmlText(s.sender)}</span></div>
+        <div class="kc-mail-kpi"><b>${Number(w.sent || 0)}</b><span>Sent in the last 7 days</span></div>
+        <div class="kc-mail-kpi ${w.failed ? 'is-bad' : ''}"><b>${Number(w.failed || 0)}</b><span>Failed in the last 7 days</span></div>
+        <div class="kc-mail-kpi"><b>${Number(s.users_with_email)} / ${Number(s.users_total)}</b><span>Active users with an email address</span></div>`
+      const notes = []
+      if (s.problem) notes.push(s.problem)
+      if (s.redirect_all) notes.push(`Test mode: every email is sent to ${s.redirect_all} instead of the real recipient. Remove MAIL_REDIRECT_ALL from .env to go live.`)
+      if (!s.public_url_configured) notes.push(`Links in emails use the address the action came from (${s.public_url}). Set KC_PUBLIC_URL in .env to the address users open.`)
+      if (warn) {
+        warn.innerHTML = notes.map(n => `<div>• ${escapeHtmlText(n)}</div>`).join('')
+        warn.classList.toggle('hide', notes.length === 0)
+      }
+    } catch (err) {
+      box.innerHTML = `<div class="kc-mail-kpi is-bad"><b>Unavailable</b><span>${escapeHtmlText(err.message)}</span></div>`
+    }
+    fetchAdminEmailOutbox()
+  }
+
+  async function fetchAdminEmailOutbox() {
+    const body = document.getElementById('admin-email-outbox-body')
+    if (!body || !token) return
+    const filter = (document.getElementById('admin-email-filter') || {}).value || 'all'
+    try {
+      const res = await fetch(`/api/admin/email/outbox?status=${encodeURIComponent(filter)}&limit=150`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) throw new Error(await apiErrorMessage(res, 'Could not load the email log'))
+      const rows = await res.json()
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="5" class="kc-mail-empty">No emails yet. Upload or review a KB, or send a test email.</td></tr>'
+        return
+      }
+      body.innerHTML = rows.map(r => `
+        <tr>
+          <td style="white-space:nowrap;">${escapeHtmlText(r.created_at)}</td>
+          <td>${escapeHtmlText(r.to)}</td>
+          <td>${escapeHtmlText(r.subject)}${r.error ? `<div class="kc-mail-err">${escapeHtmlText(r.error)}</div>` : ''}</td>
+          <td><span class="kc-mail-status s-${escapeHtmlText(r.status)}">${escapeHtmlText(kcStatusLabel[r.status] || r.status)}</span></td>
+          <td style="white-space:nowrap; text-align:right;">
+            <button type="button" class="btn btn-secondary" style="padding:3px 8px; font-size:0.72rem;" onclick="kcPreviewEmail(${Number(r.id)})">Preview</button>
+            ${(r.status === 'failed' || r.status === 'skipped') ? `<button type="button" class="btn btn-secondary" style="padding:3px 8px; font-size:0.72rem; color:var(--c-amber);" onclick="kcResendEmail(${Number(r.id)})">Resend</button>` : ''}
+          </td>
+        </tr>`).join('')
+    } catch (err) {
+      body.innerHTML = `<tr><td colspan="5" class="kc-mail-empty">${escapeHtmlText(err.message)}</td></tr>`
+    }
+  }
+
+  window.kcPreviewEmail = async function(id) {
+    try {
+      const res = await fetch(`/api/admin/email/outbox/${id}/preview`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) throw new Error(await apiErrorMessage(res, 'Could not load the email'))
+      const html = await res.text()
+      const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
+      window.open(url, '_blank', 'noopener')
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
+    } catch (err) { alert(err.message) }
+  }
+
+  window.kcResendEmail = async function(id) {
+    try {
+      const res = await fetch(`/api/admin/email/outbox/${id}/resend`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+      if (!res.ok) throw new Error(await apiErrorMessage(res, 'Could not resend'))
+      setTimeout(fetchAdminEmailOutbox, 300)
+    } catch (err) { alert(err.message) }
+  }
+
+  const btnEmailTest = document.getElementById('btn-admin-email-test')
+  if (btnEmailTest) {
+    btnEmailTest.addEventListener('click', async () => {
+      const out = document.getElementById('admin-email-test-result')
+      const to = (document.getElementById('admin-email-test-to') || {}).value || ''
+      btnEmailTest.disabled = true
+      try {
+        const res = await fetch('/api/admin/email/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ to: to.trim() })
+        })
+        if (!res.ok) throw new Error(await apiErrorMessage(res, 'Could not send the test email'))
+        const data = await res.json()
+        if (out) { out.textContent = data.message; out.style.color = 'var(--c-emerald)' }
+        setTimeout(fetchAdminEmail, 4000)
+      } catch (err) {
+        if (out) { out.textContent = err.message; out.style.color = 'var(--c-rose)' }
+      } finally {
+        btnEmailTest.disabled = false
+      }
+    })
+  }
+  const emailFilter = document.getElementById('admin-email-filter')
+  if (emailFilter) emailFilter.addEventListener('change', fetchAdminEmailOutbox)
+  const btnEmailRefresh = document.getElementById('btn-admin-email-refresh')
+  if (btnEmailRefresh) btnEmailRefresh.addEventListener('click', fetchAdminEmail)
 
   adminTabs.forEach(t => {
     const btn = document.getElementById(t.btnId)
@@ -5954,7 +6165,7 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
         const roleColor = roleKey === 'admin' ? '#f43f5e' : (roleKey === 'editor' ? '#34d399' : (roleKey === 'reviewer' ? '#38bdf8' : '#94a3b8'))
         const roleText = roleKey === 'admin' ? 'var(--c-rose)' : (roleKey === 'editor' ? 'var(--c-emerald)' : (roleKey === 'reviewer' ? 'var(--c-sky)' : 'var(--text-muted)'))
         const roleLabel = { admin: 'Super Admin', editor: 'Contributor / Author', reviewer: 'Reviewer', viewer: 'Reader' }[roleKey] || (u.role || 'Reader')
-        const spaceLabel = { all: '🌐 All Products', xpa: '⚡ Magic xpa', xpi: '🔗 Magic xpi', cloud_native: '☁️ Cloud Native', general: '📁 General' }[u.product_space || 'all'] || escapeHtmlText(u.product_space)
+        const spaceLabel = roleKey === 'admin' ? '🌐 All Products (full access)' : ({ all: '🌐 All Products', xpa: '⚡ Magic xpa', xpi: '🔗 Magic xpi', cloud_native: '☁️ Cloud Native', general: '📁 General' }[u.product_space || 'all'] || escapeHtmlText(u.product_space))
         const isSelf = (u.username || '').toLowerCase() === (username || '').toLowerCase()
 
         const tr = document.createElement('tr')
@@ -5965,6 +6176,9 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
               <i data-lucide="mail" style="width:15px; height:15px; color:var(--link);"></i>
               <span>${escapeHtmlText(u.username)}${isSelf ? ' <span style="font-size:0.7rem; color:var(--text-muted); font-weight:600;">(you)</span>' : ''}</span>
             </div>
+            ${u.email
+              ? (u.email.toLowerCase() !== (u.username || '').toLowerCase() ? `<div style="font-size:0.74rem; font-weight:500; color:var(--text-muted); margin:3px 0 0 23px;">Emails go to ${escapeHtmlText(u.email)}</div>` : '')
+              : `<div style="font-size:0.74rem; font-weight:600; color:var(--c-amber); margin:3px 0 0 23px;">No email set: gets no notifications. Click Edit to add one.</div>`}
           </td>
           <td style="padding:12px 16px;">
             <span style="font-size:0.75rem; padding:3px 8px; border-radius:6px; background:${isActive ? 'rgba(16,185,129,0.15)' : 'rgba(148,163,184,0.15)'}; color:${isActive ? 'var(--c-emerald)' : 'var(--text-muted)'};">
@@ -5981,7 +6195,7 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
           </td>
           <td style="padding:12px 16px; text-align:right;">
             <div style="display:flex; justify-content:flex-end; gap:8px;">
-              <button class="btn btn-secondary" style="padding:4px 8px; font-size:0.75rem;" onclick="openEditUserModal(${Number(u.id)}, ${jsArg(u.username)}, ${jsArg(u.role)}, ${jsArg(u.product_space || 'all')}, ${isActive})">
+              <button class="btn btn-secondary" style="padding:4px 8px; font-size:0.75rem;" onclick="openEditUserModal(${Number(u.id)}, ${jsArg(u.username)}, ${jsArg(u.role)}, ${jsArg(u.product_space || 'all')}, ${isActive}, ${jsArg(u.email || '')})">
                 <i data-lucide="edit" style="width:13px; height:13px;"></i> Edit
               </button>
               ${(u.username || '').toLowerCase() !== 'admin' && !isSelf ? `
@@ -6082,6 +6296,8 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
       formData.append('role', roleVal)
       formData.append('product_space', spaceVal)
       formData.append('is_active', statusVal)
+      const newEmailEl = document.getElementById('admin-new-user-email')
+      if (newEmailEl && newEmailEl.value.trim()) formData.append('email', newEmailEl.value.trim())
 
       const activeToken = localStorage.getItem('token') || token
 
@@ -6116,7 +6332,9 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
   }
 
   // Edit User Global Handlers
-  window.openEditUserModal = function(id, name, userRole, space, isActive) {
+  window.openEditUserModal = function(id, name, userRole, space, isActive, email) {
+    const editEmail = document.getElementById('admin-edit-user-email')
+    if (editEmail) editEmail.value = email || ''
     const editId = document.getElementById('admin-edit-user-id')
     const editName = document.getElementById('admin-edit-user-name')
     const editRole = document.getElementById('admin-edit-user-role')
@@ -6131,8 +6349,26 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
     if (editSpace) editSpace.value = space || 'all'
     if (editStatus) editStatus.value = (isActive !== false) ? 'true' : 'false'
     if (editPass) editPass.value = ''
+    kcSyncAdminSpace('admin-edit-user-role', 'admin-edit-user-space')
     if (modal) modal.classList.remove('hide')
   }
+
+  function kcSyncAdminSpace(roleId, spaceId) {
+    const roleSel = document.getElementById(roleId)
+    const spaceSel = document.getElementById(spaceId)
+    const hint = document.getElementById(`${spaceId}-hint`)
+    if (!roleSel || !spaceSel) return
+    const isAdminRole = (roleSel.value || '').toLowerCase() === 'admin'
+    if (isAdminRole) spaceSel.value = 'all'
+    spaceSel.disabled = isAdminRole
+    if (hint) hint.classList.toggle('hide', !isAdminRole)
+  }
+  ;[['admin-edit-user-role', 'admin-edit-user-space'], ['admin-new-user-role', 'admin-new-user-space']].forEach(([r, s]) => {
+    const el = document.getElementById(r)
+    if (el) el.addEventListener('change', () => kcSyncAdminSpace(r, s))
+  })
+  const kcAddUserRole = document.getElementById('admin-new-user-role')
+  if (kcAddUserRole) setTimeout(() => kcSyncAdminSpace('admin-new-user-role', 'admin-new-user-space'), 0)
 
   window.closeEditUserModal = function() {
     const modal = document.getElementById('modal-admin-edit-user')
@@ -6159,6 +6395,8 @@ Inspection of \`server.log\` indicated thread pool saturation under GigaSpaces G
       formData.append('product_space', spaceVal)
       formData.append('is_active', statusVal)
       if (passVal) formData.append('password', passVal)
+      const emailEl = document.getElementById('admin-edit-user-email')
+      if (emailEl) formData.append('email', emailEl.value.trim())
 
       try {
         const res = await fetch(`/api/admin/users/${id}`, {
@@ -7279,6 +7517,7 @@ zeroGrid.innerHTML = ''
         await loadBookmarks()
         renderLandingSections()
         switchProductScope('all')
+        kcOpenEmailLink()
       } catch (err) {
         if (errBox) {
           errBox.textContent = err.message
@@ -7326,6 +7565,7 @@ zeroGrid.innerHTML = ''
         await loadBookmarks()
         renderLandingSections()
         switchProductScope('all')
+        kcOpenEmailLink()
       } catch (err) {
         if (errBox) {
           errBox.textContent = err.message
@@ -7382,4 +7622,40 @@ zeroGrid.innerHTML = ''
       })
       .catch(() => {})
   }
+  // ---- Links from notification emails: /?doc=ID and /?review=ID ----
+  function kcOpenEmailLink() {
+    let link = null
+    try {
+      const p = new URLSearchParams(window.location.search)
+      if (p.get('doc')) link = { type: 'doc', id: p.get('doc') }
+      else if (p.get('review')) link = { type: 'review', id: p.get('review') }
+      if (link) {
+        sessionStorage.setItem('kc_email_link', JSON.stringify(link))
+        window.history.replaceState(null, '', window.location.pathname)
+      } else {
+        link = JSON.parse(sessionStorage.getItem('kc_email_link') || 'null')
+      }
+    } catch (_) {}
+    if (!link || !/^\d+$/.test(String(link.id))) return
+    const normRole = (role || '').toLowerCase()
+    if (link.type === 'review') {
+      if (!token) { kcShowLoginForLink(); return }
+      try { sessionStorage.removeItem('kc_email_link') } catch (_) {}
+      if (normRole === 'admin' || normRole === 'reviewer') {
+        window.__kcReviewLinkId = link.id
+        const modal = document.getElementById('modal-review-queue')
+        if (modal) modal.classList.remove('hide')
+        fetchReviewQueue()
+      } else {
+        openDocument(link.id)
+      }
+      return
+    }
+    try { sessionStorage.removeItem('kc_email_link') } catch (_) {}
+    openDocument(link.id)
+  }
+  function kcShowLoginForLink() {
+    if (typeof window.openLoginPage === 'function') window.openLoginPage('Please sign in to open the KB from your email.')
+  }
+  setTimeout(kcOpenEmailLink, 400)
 })
